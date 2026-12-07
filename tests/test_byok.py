@@ -40,6 +40,8 @@ def remote(request: httpx.Request) -> httpx.Response:
     assert key
     if "bad-credentials" in key:
         return httpx.Response(401, json={"error": {"message": key, "type": "authentication_error", "code": 401}})
+    if "invalid-gemini-config" in key:
+        return httpx.Response(400, json={"error": {"message": key, "status": "INVALID_ARGUMENT", "code": 400}})
     if "out-of-credits" in key:
         return httpx.Response(429, json={"error": {"message": key, "type": "rate_limit", "code": "insufficient_quota"}})
     if "rate-limit" in key:
@@ -101,16 +103,63 @@ async def test_official_sdk_adapters(provider):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value,code", [
-    ("bad-credentials", "authentication_or_access_denied"),
-    ("out-of-credits", "quota_exhausted"),
-    ("rate-limit", "rate_limit_or_quota"),
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "models/gemini-3.8-flash"])
+async def test_gemini_38_flash_connection_and_generation(model, caplog):
+    key = "fixture-gemini-38-credential"
+    requests = []
+
+    def dispatch(request):
+        requests.append(request)
+        return remote(request)
+
+    app = create_app(settings(), transport=httpx.MockTransport(dispatch))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://backend",
+    ) as client:
+        account = await client.post(API + "/auth/register", json=form("gemini-reader"), headers={"Origin": ORIGIN})
+        assert account.status_code == 201
+        headers = csrf(account.json())
+        connection = await client.post(API + "/providers/connect/llm", headers=headers, json={
+            "provider": "gemini", "model": model, "api_key": key,
+        })
+        assert connection.status_code == 200
+        assert (connection.json()["model"], connection.json()["status"]) == (model, "connected")
+        submitted = await client.post(API + "/research", headers=headers, json={"query": "What is our name?"})
+        assert submitted.status_code == 202
+        assert submitted.json()["provider"] == "gemini"
+        run = f"{API}/research/{submitted.json()['id']}"
+        assert "run.completed" in (await client.get(run + "/events")).text
+        report = await client.get(run + "/report")
+        assert "Fixture received an isolated answer." in report.json()["markdown"]
+
+    assert len(requests) == 2
+    expected = [(PROBE.output_tokens, "connection validation"), (650, "What is our name?")]
+    for request, (limit, purpose) in zip(requests, expected, strict=True):
+        assert request.url.host == "generativelanguage.googleapis.com"
+        assert request.url.path == "/v1/models/gemini-3.8-flash:generateContent"
+        assert not request.url.query and request.headers["x-goog-api-key"] == key
+        assert key.encode() not in request.content
+        payload = json.loads(request.content)
+        assert payload["generationConfig"] == {
+            "maxOutputTokens": limit, "responseMimeType": "application/json", "thinkingConfig": {"thinking_level": "LOW"},
+        }
+        assert "Schema:" in payload["systemInstruction"]["parts"][0]["text"]
+        assert purpose in payload["contents"][0]["parts"][0]["text"]
+    assert all(key not in data for data in (connection.text, report.text, caplog.text))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,value,code", [
+    ("openai", "bad-credentials", "authentication_or_access_denied"),
+    ("openai", "out-of-credits", "quota_exhausted"),
+    ("openai", "rate-limit", "rate_limit_or_quota"),
+    ("gemini", "invalid-gemini-config", "invalid_request_or_model"),
 ])
-async def test_provider_errors_expose_only_normalized_status(value, code):
+async def test_provider_errors_expose_only_normalized_status(provider, value, code):
     config = settings()
     supplied = f"fixture-only-{value}"
     provider_router = BYOKRouter(config, httpx.MockTransport(remote))
-    bound = provider_router.bind("openai", "test-model", lambda: supplied)
+    bound = provider_router.bind(provider, CATALOG[provider][1], lambda: supplied)
     with pytest.raises(ServiceError) as error:
         await bound.generate(PROBE, {"purpose": "connection validation"}, Budget(ResearchRequest(query="Probe model"), config))
     assert error.value.code == code

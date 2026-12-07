@@ -20,8 +20,11 @@ class GeminiAdapter:
         config = types.GenerateContentConfig(
             system_instruction=system, response_mime_type="application/json", max_output_tokens=limit,
         )
-        if model.startswith(("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")):
-            config.thinking_config = types.ThinkingConfig(thinking_level="MINIMAL")
+        model_id = model.removeprefix("models/")
+        if model_id == "gemini-3.8-flash" or model_id.startswith("gemini-3.8-flash-"):
+            config.thinking_config = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+        elif model_id.startswith(("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")):
+            config.thinking_config = types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
         async with genai.Client(api_key=key, vertexai=False, http_options=options).aio as client:
             response = await client.models.generate_content(model=model, contents=message, config=config)
         usage = response.usage_metadata
