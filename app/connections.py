@@ -25,6 +25,9 @@ GEMINI_MESSAGES = {
     "authentication_or_access_denied": "This API key or project does not have permission to use Gemini.",
     "invalid_model": "Gemini could not find this model for your project or the API endpoint.",
     "invalid_request": "Gemini rejected the request configuration. The server logs contain the diagnostic.",
+    "location_restricted": "Gemini rejected the request from the AMOR server's network location.",
+    "billing_required": "Google reports that this Gemini project does not meet a billing prerequisite.",
+    "provider_precondition": "Google rejected a project or server prerequisite. The server logs contain the diagnostic.",
     "quota_exhausted": "This Gemini project has exhausted its API quota or credits.",
     "rate_limit_or_quota": "Gemini is limiting requests for this project. Wait briefly and try again.",
     "provider_unavailable": "Gemini is temporarily unavailable. Try again shortly.",
@@ -75,6 +78,7 @@ def status_view(row: CredentialRow | None) -> dict | None:
 def provider_error(error: ServiceError) -> HTTPException:
     status = {"authentication_or_access_denied": 422, "invalid_request_or_model": 422,
               "invalid_api_key": 422, "invalid_model": 422, "invalid_request": 422,
+              "location_restricted": 422, "billing_required": 422, "provider_precondition": 422,
               "quota_exhausted": 429, "rate_limit_or_quota": 429, "credential_disconnected": 409}.get(error.code, 503)
     detail = {"provider": error.service, "code": error.code}
     if error.service == "gemini" and error.code in GEMINI_MESSAGES:

@@ -49,6 +49,14 @@ def rejection(error: errors.APIError) -> tuple[str, str]:
         return "timeout", "Gemini did not respond before the deadline."
     if error.code >= 500:
         return "provider_unavailable", "Gemini reported a temporary service failure."
+    if error.status == "FAILED_PRECONDITION":
+        if "user location is not supported" in message:
+            return "location_restricted", "User location is not supported for the API use."
+        if "free tier" in message and any(location in message for location in ("country", "location", "region")):
+            return "location_restricted", "The Gemini API Free Tier is unavailable from the request location."
+        if "billing" in message or "BILLING_DISABLED" in reasons:
+            return "billing_required", "Google requires a change to the Gemini project's billing configuration."
+        return "provider_precondition", "Google rejected a prerequisite for this project or request origin."
     if "thinking level" in message or "thinkingconfig" in message:
         return "invalid_request", "Gemini rejected the thinking configuration."
     if any(field in message for field in ("responseschema", "responsejsonschema", "response schema", "json schema", "responsemimetype")):
