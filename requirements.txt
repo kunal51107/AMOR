@@ -1,0 +1,17 @@
+fastapi==0.165.1
+httpx==0.29.0
+httpx2==2.17.1
+langgraph==1.2.25
+langsmith==0.16.7
+pydantic==2.14.4
+pydantic-settings==2.16.4
+SQLAlchemy==2.1.9
+uvicorn==0.55.0
+alembic==1.20.1
+anthropic==2.17.0
+argon2-cffi==25.1.0
+cryptography==51.0.1
+email-validator==2.4.0
+google-genai==3.7.0
+openai==3.65.0
+psycopg[binary]==3.3.9
