@@ -1,8 +1,10 @@
 import httpx
 
+from ..budget import Budget
 from ..config import LiveProvider, Settings
+from ..network import ServiceError
 from .anthropic import AnthropicAdapter
-from .base import BoundProvider, KeyResolver
+from .base import PROBE, BoundProvider, KeyResolver
 from .gemini import GeminiAdapter
 from .grok import GrokAdapter
 from .openai import OpenAIAdapter
@@ -18,10 +20,21 @@ CATALOG = {
 class BYOKRouter:
     def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
         self.settings = settings
+        self.gemini = GeminiAdapter(transport)
         self.adapters = {
-            "gemini": GeminiAdapter(transport), "openai": OpenAIAdapter(transport),
+            "gemini": self.gemini, "openai": OpenAIAdapter(transport),
             "anthropic": AnthropicAdapter(transport), "grok": GrokAdapter(transport),
         }
 
     def bind(self, provider: LiveProvider, model: str, key: KeyResolver) -> BoundProvider:
         return BoundProvider(provider, model, self.adapters[provider], key, self.settings)
+
+    async def validate_connection(self, provider: LiveProvider, model: str | None, key: KeyResolver, budget: Budget) -> None:
+        if not model:
+            raise ServiceError(provider, "invalid_model")
+        if provider == "gemini":
+            await self.gemini.probe(key(), model, min(self.settings.request_timeout_seconds, budget.time_left()))
+        else:
+            reply = await self.bind(provider, model, key).generate(PROBE, {"purpose": "connection validation"}, budget)
+            if not reply.connected:
+                raise ServiceError(provider, "invalid_model_output")

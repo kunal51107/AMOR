@@ -8,7 +8,6 @@ from pydantic import Field, SecretStr, StringConstraints
 from .budget import Budget, BudgetExhausted
 from .config import LiveProvider, secret
 from .network import ServiceError
-from .providers.base import PROBE
 from .providers.router import CATALOG
 from .retrieval import Search
 from .schemas import ResearchRequest, Schema
@@ -20,6 +19,19 @@ Kind = Literal["llm", "search"]
 Model = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100,
                                         pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$")]
 APIKey = Annotated[SecretStr, Field(min_length=8, max_length=2048)]
+
+GEMINI_MESSAGES = {
+    "invalid_api_key": "Gemini rejected this API key as invalid or expired.",
+    "authentication_or_access_denied": "This API key or project does not have permission to use Gemini.",
+    "invalid_model": "Gemini could not find this model for your project or the API endpoint.",
+    "invalid_request": "Gemini rejected the request configuration. The server logs contain the diagnostic.",
+    "quota_exhausted": "This Gemini project has exhausted its API quota or credits.",
+    "rate_limit_or_quota": "Gemini is limiting requests for this project. Wait briefly and try again.",
+    "provider_unavailable": "Gemini is temporarily unavailable. Try again shortly.",
+    "timeout": "Gemini did not respond in time. Try again shortly.",
+    "network_error": "AMOR could not reach Gemini. Try again shortly.",
+    "invalid_model_output": "Gemini responded but did not return the expected connection test reply.",
+}
 
 
 class LLMForm(Schema):
@@ -62,8 +74,12 @@ def status_view(row: CredentialRow | None) -> dict | None:
 
 def provider_error(error: ServiceError) -> HTTPException:
     status = {"authentication_or_access_denied": 422, "invalid_request_or_model": 422,
+              "invalid_api_key": 422, "invalid_model": 422, "invalid_request": 422,
               "quota_exhausted": 429, "rate_limit_or_quota": 429, "credential_disconnected": 409}.get(error.code, 503)
-    return HTTPException(status, detail={"provider": error.service, "code": error.code})
+    detail = {"provider": error.service, "code": error.code}
+    if error.service == "gemini" and error.code in GEMINI_MESSAGES:
+        detail["message"] = GEMINI_MESSAGES[error.code]
+    return HTTPException(status, detail=detail)
 
 
 @contextmanager
@@ -90,10 +106,7 @@ async def validate(request: Request, kind: Kind, provider: str, model: str | Non
     async with state.probe_slots:
         try:
             if kind == "llm":
-                adapter = state.byok.bind(provider, model, resolver)
-                reply = await adapter.generate(PROBE, {"purpose": "connection validation"}, budget)
-                if not reply.connected:
-                    raise ServiceError(provider, "invalid_model_output")
+                await state.byok.validate_connection(provider, model, resolver, budget)
             else:
                 result = await Tavily(state.network, resolver).search(
                     Search("tavily", "IANA example domains"), 1, budget, lambda _: None,

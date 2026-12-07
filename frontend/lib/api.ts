@@ -21,6 +21,8 @@ export async function apiError(response: Response): Promise<ApiError> {
       : `${detail.provider} is missing its API key in the backend configuration.`;
   } else if (detail?.code === "disabled") {
     message = `${detail.provider} is disabled in the backend configuration.`;
+  } else if (typeof detail?.message === "string") {
+    message = detail.message;
   } else if (typeof detail?.code === "string") {
     const guidance: Record<string, string> = {
       authentication_or_access_denied: "The provider rejected this key or its permissions.",

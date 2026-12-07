@@ -56,11 +56,14 @@ def remote(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"results": [{
             "url": "https://example.org/source", "title": "Example source", "content": "Example source description.",
         }]})
-    assert "untrusted" in info
-    text = json.dumps(reply)
+    gemini_probe = host == "generativelanguage.googleapis.com" and body["contents"][0]["parts"][0]["text"] == "Reply with OK."
+    if not gemini_probe:
+        assert "untrusted" in info
+    text = "OK." if gemini_probe else json.dumps(reply)
     if host == "generativelanguage.googleapis.com":
         assert "generateContent" in request.url.path
-        assert body["generationConfig"]["responseMimeType"] == "application/json"
+        if not gemini_probe:
+            assert body["generationConfig"]["responseMimeType"] == "application/json"
         return httpx.Response(200, json={
             "candidates": [{"content": {"parts": [{"text": text}], "role": "model"}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": 25, "totalTokenCount": 36},
@@ -103,9 +106,11 @@ async def test_official_sdk_adapters(provider):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["gemini-3.8-flash", "models/gemini-3.8-flash"])
-async def test_gemini_38_flash_connection_and_generation(model, caplog):
-    key = "fixture-gemini-38-credential"
+@pytest.mark.parametrize("model,thinking_level", [
+    ("gemini-3.5-flash-lite", "MINIMAL"), ("gemini-3.8-flash", "LOW"), ("models/gemini-3.8-flash", "LOW"),
+])
+async def test_gemini_connection_and_generation(model, thinking_level, caplog):
+    key = "fixture-gemini-credential"
     requests = []
 
     def dispatch(request):
@@ -124,6 +129,8 @@ async def test_gemini_38_flash_connection_and_generation(model, caplog):
         })
         assert connection.status_code == 200
         assert (connection.json()["model"], connection.json()["status"]) == (model, "connected")
+        retest = await client.post(API + "/providers/test", headers=headers, json={"kind": "llm"})
+        assert retest.status_code == 200 and retest.json()["status"] == "connected"
         submitted = await client.post(API + "/research", headers=headers, json={"query": "What is our name?"})
         assert submitted.status_code == 202
         assert submitted.json()["provider"] == "gemini"
@@ -132,20 +139,24 @@ async def test_gemini_38_flash_connection_and_generation(model, caplog):
         report = await client.get(run + "/report")
         assert "Fixture received an isolated answer." in report.json()["markdown"]
 
-    assert len(requests) == 2
-    expected = [(PROBE.output_tokens, "connection validation"), (650, "What is our name?")]
-    for request, (limit, purpose) in zip(requests, expected, strict=True):
+    assert len(requests) == 3
+    for request in requests:
         assert request.url.host == "generativelanguage.googleapis.com"
-        assert request.url.path == "/v1/models/gemini-3.8-flash:generateContent"
+        assert request.url.path == f"/v1/models/{model.removeprefix('models/')}:generateContent"
         assert not request.url.query and request.headers["x-goog-api-key"] == key
         assert key.encode() not in request.content
+    for request in requests[:2]:
         payload = json.loads(request.content)
-        assert payload["generationConfig"] == {
-            "maxOutputTokens": limit, "responseMimeType": "application/json", "thinkingConfig": {"thinking_level": "LOW"},
-        }
-        assert "Schema:" in payload["systemInstruction"]["parts"][0]["text"]
-        assert purpose in payload["contents"][0]["parts"][0]["text"]
-    assert all(key not in data for data in (connection.text, report.text, caplog.text))
+        assert set(payload) == {"contents", "generationConfig"}
+        assert payload["contents"][0]["parts"] == [{"text": "Reply with OK."}]
+        assert payload["generationConfig"] == {"maxOutputTokens": 64}
+    generation = json.loads(requests[2].content)
+    assert generation["generationConfig"] == {
+        "maxOutputTokens": 650, "responseMimeType": "application/json", "thinkingConfig": {"thinking_level": thinking_level},
+    }
+    assert "Schema:" in generation["systemInstruction"]["parts"][0]["text"]
+    assert "What is our name?" in generation["contents"][0]["parts"][0]["text"]
+    assert all(key not in data for data in (connection.text, retest.text, report.text, caplog.text))
 
 
 @pytest.mark.asyncio
@@ -153,7 +164,7 @@ async def test_gemini_38_flash_connection_and_generation(model, caplog):
     ("openai", "bad-credentials", "authentication_or_access_denied"),
     ("openai", "out-of-credits", "quota_exhausted"),
     ("openai", "rate-limit", "rate_limit_or_quota"),
-    ("gemini", "invalid-gemini-config", "invalid_request_or_model"),
+    ("gemini", "invalid-gemini-config", "invalid_request"),
 ])
 async def test_provider_errors_expose_only_normalized_status(provider, value, code):
     config = settings()
@@ -164,6 +175,46 @@ async def test_provider_errors_expose_only_normalized_status(provider, value, co
         await bound.generate(PROBE, {"purpose": "connection validation"}, Budget(ResearchRequest(query="Probe model"), config))
     assert error.value.code == code
     assert supplied not in str(error.value)
+
+
+@pytest.mark.parametrize("upstream,google_type,google_detail,upstream_message,expected_http,expected_code,diagnostic", [
+    (400, "INVALID_ARGUMENT", {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"},
+     "Invalid credential", 422, "invalid_api_key", "invalid or expired"),
+    (403, "PERMISSION_DENIED", {}, "Access denied", 422, "authentication_or_access_denied", "lacks permission"),
+    (404, "NOT_FOUND", {}, "Model not found", 422, "invalid_model", "model is unavailable"),
+    (400, "INVALID_ARGUMENT", {}, "Unsupported thinking level", 422, "invalid_request", "rejected the thinking"),
+    (429, "RESOURCE_EXHAUSTED", {"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+     "Limit reached", 429, "quota_exhausted", "exceeded its quota"),
+    (429, "RESOURCE_EXHAUSTED", {}, "Please retry in one second", 429, "rate_limit_or_quota", "throttled"),
+    (503, "UNAVAILABLE", {}, "High demand", 503, "provider_unavailable", "temporary service failure"),
+    (504, "DEADLINE_EXCEEDED", {}, "Deadline expired", 503, "timeout", "before the deadline"),
+])
+def test_gemini_connection_rejection_is_differentiated_and_safe(
+    upstream, google_type, google_detail, upstream_message, expected_http, expected_code, diagnostic, caplog,
+):
+    key = "fixture-private-gemini-key"
+    echoed_prompt = "Reply with OK."
+    echoed_header = "Authorization: Bearer never-log-this"
+
+    def rejected(request):
+        return httpx.Response(upstream, json={"error": {
+            "code": upstream, "status": google_type, "details": [google_detail],
+            "message": f"{upstream_message} {key} {echoed_prompt} {echoed_header}",
+        }})
+
+    app = create_app(settings(), transport=httpx.MockTransport(rejected))
+    with TestClient(app) as client:
+        account = client.post(API + "/auth/register", json=form("gemini-errors")).json()
+        response = client.post(API + "/providers/connect/llm", headers=csrf(account), json={
+            "provider": "gemini", "model": "gemini-3.5-flash-lite", "api_key": key,
+        })
+        assert response.status_code == expected_http
+        detail = response.json()["detail"]
+        assert detail["provider"] == "gemini" and detail["code"] == expected_code and detail["message"]
+        assert client.get(API + "/providers/configured").json()["llm"] is None
+    assert f"HTTP {upstream}, {google_type}, {expected_code}" in caplog.text and diagnostic in caplog.text
+    for private in (key, echoed_prompt, echoed_header):
+        assert private not in response.text and private not in caplog.text
 
 
 def test_encryption_validation():

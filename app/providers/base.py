@@ -18,6 +18,8 @@ class Adapter(Protocol):
 
 
 def classify(error: Exception) -> str:
+    if isinstance(error, ServiceError):
+        return error.code
     status = getattr(error, "status_code", None) or getattr(error, "code", None)
     if not isinstance(status, int):
         status = None
