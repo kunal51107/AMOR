@@ -15,7 +15,7 @@ import { describeEvent, eventStage, projectEvents, stageLabels, stages, type Sta
 import { category, count, dateText, duration, humanize, isTerminal, pct, sourceLabels } from "@/lib/format";
 import { api } from "@/lib/api";
 import { useRun } from "@/hooks/use-run";
-import { Drawer, ErrorNotice, Loading, ModeBadge, Page, RunBadge } from "@/components/ui";
+import { Drawer, ErrorNotice, ModeBadge, Page, RunBadge } from "@/components/ui";
 
 const glyphs = {
   planner: Workflow, academic: BookOpen, web: Globe2, local: Search, fusion: Layers3,
@@ -126,8 +126,7 @@ export function Workspace({ id }: { id: string }) {
     complete: "Event history loaded", unavailable: "Stream unavailable",
   }[stream.state];
 
-  if (!run && !stream.events.length && stream.state === "connecting") return <Page><Loading label="Opening research run" /></Page>;
-  if (!run && stream.error && !stream.events.length) return <Page><ErrorNotice message={stream.error} retry={stream.retry} />
+  if (!run && !stream.events.length && stream.state === "unavailable" && stream.error) return <Page><ErrorNotice message={stream.error} retry={stream.retry} />
     <Link href="/history" className="button secondary">Research history</Link></Page>;
 
   const tiles = [

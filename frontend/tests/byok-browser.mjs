@@ -19,7 +19,7 @@ const password = randomUUID();
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
 
-async function submit(query) {
+async function submit(query, onWorkspaceOpen) {
   await page.getByRole("textbox", { name: "Research question" }).fill(query);
   const submitted = page.waitForResponse((response) => response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/backend/api/v1/research");
@@ -27,6 +27,7 @@ async function submit(query) {
   const response = await submitted;
   assert.equal(response.status(), 202, await response.text());
   await page.waitForURL(/\/workspace\/[0-9a-f-]+$/);
+  await onWorkspaceOpen?.();
   const record = await response.json();
   await page.getByText("Event history loaded", { exact: true }).waitFor({ timeout: 30000 });
   const run = await (await context.request.get(`/backend/api/v1/research/${record.id}`)).json();
@@ -82,7 +83,17 @@ try {
 
   const cursorReplay = [];
   const streamPattern = /\/backend\/api\/v1\/research\/[^/]+\/events(?:\?|$)/;
+  const detailsPattern = /\/backend\/api\/v1\/research\/[0-9a-f-]{36}$/;
+  const firstStream = Promise.withResolvers();
+  const runDetails = Promise.withResolvers();
+  let streamReady = false;
+  await page.route(detailsPattern, async (route) => {
+    await runDetails.promise;
+    await route.continue();
+  });
   await page.route(streamPattern, async (route) => {
+    await firstStream.promise;
+    if (!streamReady) return route.fulfill({ status: 503, json: { detail: "Temporary event stream interruption" } });
     const last = route.request().headers()["last-event-id"];
     if (last) { cursorReplay.push(last); return route.continue(); }
     const stream = await route.fetch();
@@ -90,11 +101,27 @@ try {
     assert.match(first, /run\.queued/);
     await route.fulfill({ status: 200, contentType: "text/event-stream", body: first + "\n\n" });
   });
-  const mock = await submit("Find research studies on lead-acid cycle life and energy density.");
+  const mock = await submit("Find research studies on lead-acid cycle life and energy density.", async () => {
+    try {
+      await page.getByText("Connecting to event stream", { exact: true }).waitFor();
+      const graph = page.getByLabel("Research workflow graph");
+      await graph.getByText("Planner", { exact: true }).waitFor();
+      const initialGraph = await graph.elementHandle();
+      firstStream.resolve();
+      await page.getByRole("alert").filter({ hasText: "Temporary event stream interruption" }).waitFor();
+      assert(await initialGraph.evaluate((element) => element.isConnected), "Temporary stream errors should keep the execution graph mounted");
+    } finally {
+      streamReady = true;
+      firstStream.resolve();
+      runDetails.resolve();
+    }
+  });
+  await page.getByLabel("Research workflow graph").getByText("Planner", { exact: true }).waitFor();
   assert.equal(mock.provider, "mock");
   assert(cursorReplay.some((cursor) => Number(cursor) > 0));
   assert.equal(await page.getByText("Research request queued", { exact: true }).count(), 1);
   await page.unroute(streamPattern);
+  await page.unroute(detailsPattern);
   await page.reload();
   await page.getByText("Event history loaded", { exact: true }).waitFor();
   await page.getByRole("link", { name: "Read report" }).click();
@@ -139,7 +166,7 @@ try {
   await page.getByRole("link", { name: "History", exact: true }).click();
   await page.getByRole("link", { name: "What is our name?", exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("Verified account onboarding, key masking and failure, AI/Tavily connections, model update, Live and Mock research, SSE replay, citations, exports, history, logout, and seven responsive views.");
+  console.log("Verified account onboarding, key masking and failure, AI/Tavily connections, model update, Live and Mock research, execution graph during SSE recovery, SSE replay, citations, exports, history, logout, and seven responsive views.");
 } catch (error) {
   await page.screenshot({ path: path.join(output, "failure.png"), fullPage: true }).catch(() => {});
   throw error;
